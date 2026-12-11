@@ -250,7 +250,28 @@
     }).join('');
   }
 
-  function scroll() { log.scrollTop = log.scrollHeight; }
+  // 只有贴底时才追随流式；用户手动滚动后 stickBottom 置 false，画面停在他看的位置
+  let stickBottom = true;
+  function scroll() { if (stickBottom) log.scrollTop = log.scrollHeight; }
+  function bottom() { stickBottom = true; log.scrollTop = log.scrollHeight; }
+  function atBottom() { return log.scrollHeight - log.scrollTop - log.clientHeight <= 4; }
+
+  // 只在「用户真的动了」时脱离追随。不能靠 scroll 事件判断：
+  // 我们自己 scrollTop = scrollHeight 也会异步触发 scroll，那时内容又长了几个 token，
+  // atBottom() 已经是 false，于是刚发完消息就停止追随 —— 之前就是这个现象。
+  // 反过来，scroll 事件只用来「回到最底就重新接上」。
+  const detach = () => { stickBottom = false; };
+  log.addEventListener('wheel', detach, { passive: true });
+  log.addEventListener('touchmove', detach, { passive: true });
+  log.addEventListener('pointerdown', e => {
+    if (e.button === 1 || e.target === log) detach();   // 中键自动滚动、拖滚动条
+  }, { passive: true });
+  log.addEventListener('keydown', e => {
+    if (['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', 'Home', 'End', ' '].includes(e.key)) detach();
+  });
+  log.addEventListener('scroll', () => {
+    if (!stickBottom && atBottom()) stickBottom = true;  // 滑回底部 → 继续追随
+  }, { passive: true });
 
   function addUser(text, atts, msg) {
     const el = document.createElement('div');
@@ -748,6 +769,7 @@
         });
         if (!res.ok) throw new Error('HTTP ' + res.status);
         await reload();
+        stickBottom = true;       // 编辑重发 → 重新贴底追随
         editPaste = null;
         setEditing(false);
         const a = addAssistant();
@@ -780,6 +802,7 @@
     }));
     input.value = '';
     input.style.height = 'auto';
+    stickBottom = true;          // 发新消息 → 重新贴底追随
     addUser(text, atts);
     attachments = [];
     renderPending();

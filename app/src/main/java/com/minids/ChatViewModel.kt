@@ -1,10 +1,7 @@
 package com.minids
 
 import android.app.Application
-import android.content.Context
 import android.net.Uri
-import android.net.wifi.WifiManager
-import android.os.PowerManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.minids.data.AppSettings
@@ -77,8 +74,6 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     private val json = Json { encodeDefaults = true }
     private var server: WebServer? = null
-    private var wakeLock: PowerManager.WakeLock? = null
-    private var wifiLock: WifiManager.WifiLock? = null
     private var localSeq = 0
 
     private var job: Job? = null
@@ -521,52 +516,14 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         server = s
-        holdLocks()
         val ip = Lan.ipv4() ?: "127.0.0.1"
-        val url = "http://$ip:8080"
-        _state.update { it.copy(webOn = true, webUrl = url) }
-        runCatching { WebService.start(getApplication(), url) }.onFailure {
-            notice("前台服务没起来，息屏后可能卡顿：${it.message ?: "未知错误"}")
-        }
+        _state.update { it.copy(webOn = true, webUrl = "http://$ip:8080") }
     }
 
     private fun stopWeb() {
         runCatching { server?.stop() }
         server = null
-        releaseLocks()
-        runCatching { WebService.stop(getApplication()) }
         _state.update { it.copy(webOn = false, webUrl = null) }
-    }
-
-    /**
-     * 电脑端在用、手机屏幕却关着时，系统会让进程休眠：流式会攒成一大段一大段，
-     * 上传也要等好几分钟。开着电脑访问期间拿住 CPU 和 Wi-Fi。
-     */
-    private fun holdLocks() {
-        runCatching {
-            val app = getApplication<Application>()
-            if (wakeLock == null) {
-                val pm = app.getSystemService(Context.POWER_SERVICE) as PowerManager
-                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MiniDS:web").apply {
-                    setReferenceCounted(false)
-                    acquire()
-                }
-            }
-            if (wifiLock == null) {
-                val wm = app.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-                wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "MiniDS:wifi").apply {
-                    setReferenceCounted(false)
-                    acquire()
-                }
-            }
-        }
-    }
-
-    private fun releaseLocks() {
-        runCatching { wakeLock?.takeIf { it.isHeld }?.release() }
-        runCatching { wifiLock?.takeIf { it.isHeld }?.release() }
-        wakeLock = null
-        wifiLock = null
     }
 
     private fun webSend(

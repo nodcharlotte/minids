@@ -16,6 +16,9 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -33,6 +36,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -54,6 +58,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -61,6 +66,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChangeIgnoreConsumed
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
@@ -90,7 +98,14 @@ private enum class Sheet { None, Add, Settings }
 fun ChatScreen(vm: ChatViewModel) {
     val s by vm.state.collectAsStateWithLifecycle()
     val ctx = LocalContext.current
-    val listState = rememberLazyListState()
+    val msgs = s.chat.messages
+    // 启动时直接定位到最后一条，不再从顶部一路滑到底
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = (msgs.size - 1).coerceAtLeast(0)
+    )
+    // 是否贴着底部追随生成。用户一手动滑动就置 false。
+    var stickBottom by remember { mutableStateOf(true) }
+    val lastMsgId = msgs.lastOrNull()?.id
     var sheet by remember { mutableStateOf(Sheet.None) }
 
     var pickingForEdit by remember { mutableStateOf(false) }
@@ -112,9 +127,26 @@ fun ChatScreen(vm: ChatViewModel) {
         }
     }
 
-    val msgs = s.chat.messages
-    LaunchedEffect(msgs.size, msgs.lastOrNull()?.text?.length, msgs.lastOrNull()?.reasoning?.length) {
-        if (msgs.isNotEmpty()) listState.animateScrollToItem(msgs.lastIndex)
+    // 用户自己滑回最底 → 自动恢复追随
+    LaunchedEffect(Unit) {
+        snapshotFlow { listState.canScrollForward }.collect { canForward ->
+            if (!canForward && !stickBottom && msgs.isNotEmpty()) stickBottom = true
+        }
+    }
+
+    // 发出新消息 / 开始新回答：一定回到底部并继续追随
+    LaunchedEffect(lastMsgId) {
+        if (msgs.isEmpty()) return@LaunchedEffect
+        stickBottom = true
+        pinToBottom(listState, msgs.lastIndex)
+    }
+
+    // 流式增长：只有贴底时才跟
+    val lastTextLen = msgs.lastOrNull()?.text?.length ?: 0
+    val lastReasonLen = msgs.lastOrNull()?.reasoning?.length ?: 0
+    LaunchedEffect(lastTextLen, lastReasonLen, msgs.size) {
+        if (!stickBottom || msgs.isEmpty()) return@LaunchedEffect
+        pinToBottom(listState, msgs.lastIndex)
     }
 
     Surface(
@@ -135,8 +167,20 @@ fun ChatScreen(vm: ChatViewModel) {
             } else {
                 LazyColumn(
                     state = listState,
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 10.dp, bottom = 14.dp),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        // 用户主动滑动列表 → 停止贴底追随，画面停在他看的位置
+                        .pointerInput(Unit) {
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false)
+                                do {
+                                    val ev = awaitPointerEvent(PointerEventPass.Initial)
+                                    val moved = ev.changes.any { it.pressed && it.positionChangeIgnoreConsumed() != androidx.compose.ui.geometry.Offset.Zero }
+                                    if (moved) stickBottom = false
+                                } while (ev.changes.any { it.pressed })
+                            }
+                        },
+                    contentPadding = PaddingValues(start = 18.dp, end  = 18.dp, top = 10.dp, bottom = 14.dp),
                     verticalArrangement = Arrangement.spacedBy(20.dp)
                 ) {
                     items(msgs, key = { it.id }) { m ->
@@ -650,6 +694,27 @@ private fun Composer(
                 modifier = Modifier.padding(start = 8.dp)
             )
         }
+    }
+}
+
+/* ---------------- 滚动 ---------------- */
+
+/**
+ * 滚到真正的底部。
+ * scrollToItem 默认只把最后一条的顶部对齐到视口顶部，最后一条比屏幕高时
+ * 就只能看到前半段；这里再按剩余高度补滚一次。
+ */
+private suspend fun pinToBottom(state: LazyListState, index: Int) {
+    if (index < 0) return
+    state.scrollToItem(index)
+    repeat(3) {
+        val info = state.layoutInfo
+        val item = info.visibleItemsInfo.lastOrNull { it.index == index } ?: return
+        val bottom = item.offset + item.size
+        val limit = info.viewportEndOffset - info.afterContentPadding
+        val delta = bottom - limit
+        if (delta <= 0) return
+        if (state.scrollBy(delta.toFloat()) == 0f) return
     }
 }
 
