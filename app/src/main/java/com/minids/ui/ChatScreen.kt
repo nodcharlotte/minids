@@ -591,6 +591,14 @@ private fun Composer(
                 modifier = Modifier.padding(start = 6.dp, bottom = 6.dp)
             )
         }
+        if (state.compressing) {
+            Text(
+                "共 ${state.chat.messages.count { it.role == "user" }} 轮会话 · 压缩中…",
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 6.dp, bottom = 6.dp)
+            )
+        }
 
         Surface(
             shape = RoundedCornerShape(24.dp),

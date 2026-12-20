@@ -412,6 +412,8 @@ class WebServer(
             else -> "image/jpeg"
         }
         return newChunkedResponse(Response.Status.OK, mime, FileInputStream(file)).apply {
+            // 不让浏览器落盘缓存：图片只在网页打开期间由页面自己保存在内存里，
+            // 关掉网页就释放，避免长期占用磁盘
             addHeader("Cache-Control", "no-store")
         }
     }

@@ -72,6 +72,8 @@
   .pending .pill{display:flex;align-items:center;gap:6px;background:var(--bubble);border-radius:10px;padding:5px 9px;font-size:12px}
   .pending img{width:26px;height:26px;object-fit:cover;border-radius:6px}
   .pending button{border:0;background:transparent;color:var(--muted);cursor:pointer;font-size:13px}
+  .uploading{color:var(--muted);font-size:11px;padding:0 6px 6px}
+  .compress-tip{color:var(--muted);font-size:11px;padding:0 6px 6px}
   .editbox{
     align-self:flex-end;width:50%;max-width:50%;background:var(--bubble);border:1px solid var(--fg);
     border-radius:16px 16px 5px 16px;padding:10px 12px;display:flex;flex-direction:column;gap:8px;
@@ -110,6 +112,7 @@
   <div id="log"></div>
   <footer>
     <div id="pending" class="pending"></div>
+    <div id="compressTip" class="compress-tip" style="display:none"></div>
     <div id="menu">
       <button data-act="image">图片<small>JPEG / PNG / GIF / WebP</small></button>
       <button data-act="file">文件<small>PDF / Word / Excel / PPT / 文本</small></button>
@@ -148,6 +151,20 @@
   const usageEl = document.getElementById('usage');
   const modelEl = document.getElementById('model');
   const roundsEl = document.getElementById('rounds');
+  const compressTip = document.getElementById('compressTip');
+  let compressing = false;
+  let lastRounds = 0;
+  function setRounds(rounds, busy) {
+    const n = '共 ' + (rounds || 0) + ' 轮会话';
+    if (roundsEl) roundsEl.textContent = busy ? n + ' · 压缩中…' : n;
+    // 菜单点完就收起，提示必须放在始终可见的位置
+    if (compressTip) {
+      compressTip.textContent = n + ' · 压缩中…';
+      compressTip.style.display = busy ? 'block' : 'none';
+    }
+  }
+  setRounds(0, false);
+
 
   let streaming = false;
   let thinkOn = false;
@@ -252,26 +269,50 @@
 
   // 只有贴底时才追随流式；用户手动滚动后 stickBottom 置 false，画面停在他看的位置
   let stickBottom = true;
-  function scroll() { if (stickBottom) log.scrollTop = log.scrollHeight; }
-  function bottom() { stickBottom = true; log.scrollTop = log.scrollHeight; }
+  let selfTop = -1;                    // 我们最后一次把滚动条设到的位置
+  function scroll() {
+    if (!stickBottom) return;
+    log.scrollTop = log.scrollHeight;
+    selfTop = log.scrollTop;           // 记下实际落点（会被浏览器夹到底部）
+  }
+  function bottom() { stickBottom = true; log.scrollTop = log.scrollHeight; selfTop = log.scrollTop; }
   function atBottom() { return log.scrollHeight - log.scrollTop - log.clientHeight <= 4; }
 
-  // 只在「用户真的动了」时脱离追随。不能靠 scroll 事件判断：
-  // 我们自己 scrollTop = scrollHeight 也会异步触发 scroll，那时内容又长了几个 token，
-  // atBottom() 已经是 false，于是刚发完消息就停止追随 —— 之前就是这个现象。
-  // 反过来，scroll 事件只用来「回到最底就重新接上」。
+  // 中键自动滚动不会派发 wheel / pointerdown，只有 scroll 事件；
+  // 所以这里用「位置是否被外力改过」来判断用户滚动，任何输入方式都逃不掉。
+  // 我们自己设到 selfTop 的那次滚动会异步触发 scroll，位置正好等于 selfTop，直接忽略，
+  // 否则内容又长了几个 token，会误判成用户滚走（之前刚发完消息就停止追随就是这个）。
+  log.addEventListener('scroll', () => {
+    if (Math.abs(log.scrollTop - selfTop) <= 2) return;
+    stickBottom = atBottom();          // 用户滚到底 → 继续追随；滚开 → 停住
+  }, { passive: true });
+
   const detach = () => { stickBottom = false; };
   log.addEventListener('wheel', detach, { passive: true });
   log.addEventListener('touchmove', detach, { passive: true });
   log.addEventListener('pointerdown', e => {
-    if (e.button === 1 || e.target === log) detach();   // 中键自动滚动、拖滚动条
+    if (e.button === 1 || e.target === log) detach();   // 中键、拖滚动条
   }, { passive: true });
   log.addEventListener('keydown', e => {
     if (['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', 'Home', 'End', ' '].includes(e.key)) detach();
   });
-  log.addEventListener('scroll', () => {
-    if (!stickBottom && atBottom()) stickBottom = true;  // 滑回底部 → 继续追随
-  }, { passive: true });
+
+  // 图片只在本次打开网页期间缓存（blob 内存，关页面即释放）。
+  // 不用浏览器磁盘缓存，避免长期占空间；同一次打开里不重复向手机下载。
+  const imgCache = new Map();
+  function attachImage(img, a) {
+    const hit = a.localUrl || (a.fileId && imgCache.get(a.fileId));
+    if (hit) { img.src = hit; return; }
+    if (!a.fileId) { img.alt = a.name || '图片'; return; }
+    fetch('/api/image?id=' + encodeURIComponent(a.fileId))
+      .then(r => r.ok ? r.blob() : Promise.reject(new Error('HTTP ' + r.status)))
+      .then(blob => {
+        const url = URL.createObjectURL(blob);
+        imgCache.set(a.fileId, url);
+        img.src = url;
+      })
+      .catch(() => { img.alt = (a.name || '图片') + '（已失效）'; });
+  }
 
   function addUser(text, atts, msg) {
     const el = document.createElement('div');
@@ -281,8 +322,8 @@
       if (a.isImage && a.fileId) {
         const img = document.createElement('img');
         img.className = 'thumb';
-        img.src = a.localUrl || ('/api/image?id=' + encodeURIComponent(a.fileId));
         img.alt = a.name || '图片';
+        attachImage(img, a);
         el.appendChild(img);
       } else {
         const tag = document.createElement('div');
@@ -367,6 +408,20 @@
     return api;
   }
 
+  // 上传中提示（与手机端“正在上传…”一致）
+  let uploading = 0;
+  const uploadTip = document.createElement('div');
+  uploadTip.className = 'uploading';
+  uploadTip.textContent = '正在上传…';
+  uploadTip.style.display = 'none';
+  pendingBox.parentNode.insertBefore(uploadTip, pendingBox);
+
+  function setUploading(delta) {
+    uploading = Math.max(0, uploading + delta);
+    uploadTip.style.display = uploading > 0 ? 'block' : 'none';
+    btnSend.disabled = uploading > 0 || streaming;
+  }
+
   function renderPending() {
     pendingBox.innerHTML = '';
     attachments.forEach((a, i) => {
@@ -388,24 +443,33 @@
   }
 
   async function uploadFile(file) {
-    const res = await fetch('/api/upload', {
-      method: 'POST',
-      headers: {
-        'Content-Type': file.type || 'application/octet-stream',
-        'X-Filename': encodeURIComponent(file.name)
-      },
-      body: file
-    });
-    const data = await res.json();
-    if (data.error) { alert('上传失败：' + data.error); return; }
-    attachments.push({
-      fileId: data.fileId,
-      name: data.name,
-      isImage: data.isImage,
-      localPath: data.localPath || null,
-      localUrl: data.isImage ? URL.createObjectURL(file) : null
-    });
-    renderPending();
+    setUploading(1);
+    try {
+      const res = await fetch('/api/upload', {
+        method: 'POST',
+        headers: {
+          'Content-Type': file.type || 'application/octet-stream',
+          'X-Filename': encodeURIComponent(file.name)
+        },
+        body: file
+      });
+      const data = await res.json();
+      if (data.error) { alert('上传失败：' + data.error); return; }
+      const localUrl = data.isImage ? URL.createObjectURL(file) : null;
+      if (data.isImage && localUrl) imgCache.set(data.fileId, localUrl);
+      attachments.push({
+        fileId: data.fileId,
+        name: data.name,
+        isImage: data.isImage,
+        localPath: data.localPath || null,
+        localUrl: localUrl
+      });
+      renderPending();
+    } catch (e) {
+      alert('上传失败：' + e.message);
+    } finally {
+      setUploading(-1);
+    }
   }
 
   menu.querySelectorAll('button').forEach(btn => {
@@ -415,9 +479,17 @@
       if (act === 'image') fileImage.click();
       else if (act === 'file') fileAny.click();
       else if (act === 'compress') {
-        const r = await fetch('/api/compress', { method: 'POST' }).then(x => x.json()).catch(() => ({}));
-        if (r.ok) reload();
-        else alert('压缩失败');
+        if (compressing) return;
+        compressing = true;
+        setRounds(lastRounds, true);          // “共 X 轮会话 · 压缩中…”
+        try {
+          const r = await fetch('/api/compress', { method: 'POST' }).then(x => x.json()).catch(() => ({}));
+          if (r.ok) await reload();
+          else alert('压缩失败');
+        } finally {
+          compressing = false;
+          setRounds(lastRounds, false);
+        }
       }
     };
   });
@@ -704,7 +776,7 @@
         pill.className = 'pill';
         if (a.isImage && a.fileId) {
           const img = document.createElement('img');
-          img.src = '/api/image?id=' + encodeURIComponent(a.fileId);
+          attachImage(img, a);
           pill.appendChild(img);
         }
         const name = document.createElement('span');
@@ -853,7 +925,8 @@
       log.innerHTML = '';
       usageEl.textContent = state.usage || '';
       modelEl.textContent = state.model || 'deepseek-flash';
-      if (roundsEl) roundsEl.textContent = '共 ' + (state.rounds || 0) + ' 轮会话';
+      lastRounds = state.rounds || 0;
+      setRounds(lastRounds, compressing || !!state.compressing);
       (state.messages || []).forEach(m => {
         if (m.role === 'user') {
           addUser(m.text || '', m.attachments || [], m);

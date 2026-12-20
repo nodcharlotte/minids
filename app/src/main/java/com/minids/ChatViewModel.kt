@@ -97,6 +97,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 put("usage", st.usage)
                 put("model", st.settings.modelName ?: "deepseek-flash")
                 put("rounds", st.chat.messages.count { it.role == "user" })
+                put("compressing", st.compressing)
             }.toString()
         }
         WebBridge.imagePath = { id ->
