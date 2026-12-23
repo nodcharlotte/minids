@@ -62,6 +62,8 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
@@ -206,6 +208,8 @@ fun ChatScreen(vm: ChatViewModel) {
                                 m = m,
                                 streaming = s.streaming && m.id == msgs.lastOrNull()?.id,
                                 thinkingOn = s.settings.thinking,
+                                canEditSummary = !s.streaming && !s.compressing,
+                                onSaveSummary = vm::saveSummary,
                                 onEdit = vm::startEdit,
                                 speakerLabel = if (GroupChat.isGroupMessage(m)) GroupChat.uiName(s.settings, m) else null
                             )
@@ -268,7 +272,8 @@ fun ChatScreen(vm: ChatViewModel) {
             onGroupKeyB = vm::saveGroupKeyB,
             onPersonaA = vm::savePersonaA,
             onPersonaB = vm::savePersonaB,
-            onNsfwMode = vm::saveNsfwMode
+            onNsfwMode = vm::saveNsfwMode,
+            onGroupRounds = vm::saveGroupRounds
         )
 
         Sheet.None -> Unit
@@ -341,12 +346,14 @@ private fun MessageRow(
     m: Msg,
     streaming: Boolean,
     thinkingOn: Boolean,
+    canEditSummary: Boolean,
+    onSaveSummary: (String, String) -> Boolean,
     onEdit: (String) -> Unit,
     speakerLabel: String? = null
 ) {
     when (m.role) {
         "user" -> UserMessage(m) { onEdit(m.id) }
-        "system" -> SummaryRow(m)
+        "system" -> SummaryRow(m, canEditSummary) { onSaveSummary(m.id, it) }
         else -> AssistantMessage(m, streaming, thinkingOn, speakerLabel)
     }
 }
@@ -449,8 +456,14 @@ private fun AssistantMessage(
 }
 
 @Composable
-private fun SummaryRow(m: Msg) {
+private fun SummaryRow(m: Msg, canEdit: Boolean, onSave: (String) -> Boolean) {
     var open by rememberSaveable(m.id) { mutableStateOf(false) }
+    var editing by remember(m.id) { mutableStateOf(false) }
+    var draft by remember(m.id) { mutableStateOf("") }
+    val focusRequester = remember { FocusRequester() }
+    LaunchedEffect(editing) {
+        if (editing) focusRequester.requestFocus()
+    }
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
         Text(
             if (open) "收起摘要" else "已压缩的早前对话",
@@ -459,17 +472,91 @@ private fun SummaryRow(m: Msg) {
             modifier = Modifier
                 .clip(RoundedCornerShape(10.dp))
                 .background(MaterialTheme.colorScheme.surfaceVariant)
-                .clickable { open = !open }
+                .clickable {
+                    if (open) {
+                        open = false
+                        editing = false
+                        draft = ""
+                    } else {
+                        open = true
+                    }
+                }
                 .padding(horizontal = 10.dp, vertical = 4.dp)
         )
         if (open) {
-            Text(
-                m.text,
-                fontSize = 12.sp,
-                lineHeight = 19.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 8.dp, start = 8.dp, end = 8.dp)
-            )
+            if (!editing) {
+                Text(
+                    m.text,
+                    fontSize = 12.sp,
+                    lineHeight = 19.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .padding(top = 8.dp, start = 8.dp, end = 8.dp)
+                        .then(
+                            if (canEdit) Modifier.clickable {
+                                draft = m.text
+                                editing = true
+                            } else Modifier
+                        )
+                )
+            } else {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp, start = 8.dp, end = 8.dp)
+                ) {
+                    BasicTextField(
+                        value = draft,
+                        onValueChange = { draft = it },
+                        textStyle = TextStyle(
+                            fontSize = 12.sp,
+                            lineHeight = 19.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        ),
+                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .focusRequester(focusRequester)
+                    )
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            Modifier
+                                .size(28.dp)
+                                .clip(CircleShape)
+                                .clickable {
+                                    editing = false
+                                    draft = ""
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                "×",
+                                fontSize = 20.sp,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                        Box(
+                            Modifier
+                                .size(28.dp)
+                                .clip(CircleShape)
+                                .clickable {
+                                    if (onSave(draft)) editing = false
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                "√",
+                                fontSize = 20.sp,
+                                color = Color(0xFF2E9E4F)
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }

@@ -35,7 +35,9 @@ data class AppSettings(
     val personaA: Persona = Persona(),
     val personaB: Persona = Persona(),
     /** 群聊设置里的「安全审查解除」：仅在群聊中追加 NSFW 提示词。 */
-    val nsfwMode: Boolean = false
+    val nsfwMode: Boolean = false,
+    /** 群聊「回复轮数」：每个模型每次最多连续说几条（1–3，默认 3）。@ 点名不受影响。 */
+    val groupRounds: Int = 3
 )
 
 class PrefsStore(private val ctx: Context) {
@@ -57,6 +59,7 @@ class PrefsStore(private val ctx: Context) {
     private val personaBCall = stringPreferencesKey("persona_b_call")
     private val personaBDesc = stringPreferencesKey("persona_b_desc")
     private val nsfwMode = booleanPreferencesKey("nsfw_mode")
+    private val groupRounds = intPreferencesKey("group_rounds")
 
     val flow: Flow<AppSettings> = ctx.store.data.map {
         val enc = it[apiKeyEnc].orEmpty()
@@ -81,7 +84,8 @@ class PrefsStore(private val ctx: Context) {
                 callUser = it[personaBCall].orEmpty(),
                 desc = it[personaBDesc].orEmpty()
             ),
-            nsfwMode = it[nsfwMode] ?: false
+            nsfwMode = it[nsfwMode] ?: false,
+            groupRounds = (it[groupRounds] ?: 3).coerceIn(1, 3)
         )
     }.flowOn(Dispatchers.IO)
 
@@ -156,5 +160,9 @@ class PrefsStore(private val ctx: Context) {
 
     suspend fun setNsfwMode(v: Boolean) {
         ctx.store.edit { it[nsfwMode] = v }
+    }
+
+    suspend fun setGroupRounds(v: Int) {
+        ctx.store.edit { it[groupRounds] = v.coerceIn(1, 3) }
     }
 }

@@ -53,13 +53,16 @@
   footer{padding:6px var(--gutter) 14px;position:relative}
   .composer{display:flex;align-items:flex-end;gap:8px;border:1px solid var(--line);border-radius:24px;padding:7px 8px;background:var(--bg)}
   .composer.disabled{opacity:.45;pointer-events:none}
-  .plus{width:34px;height:34px;border-radius:50%;border:0;background:transparent;color:var(--fg);font-size:22px;line-height:1;cursor:pointer;flex:none;padding-bottom:4px}
+  .plus{width:34px;height:42px;border-radius:50%;border:0;background:transparent;color:var(--fg);cursor:pointer;flex:none;padding:0;display:flex;align-items:center;justify-content:center}
+  .plus .ic{width:26px;height:26px;display:block;fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round}
   textarea{flex:1;resize:none;border:0;outline:none;background:transparent;color:var(--fg);font-family:inherit;font-size:16px;line-height:1.6;max-height:200px;padding:8px 6px}
   .tools{display:flex;gap:6px;padding-bottom:5px}
   .chip{border:1px solid var(--line);background:transparent;color:var(--muted);border-radius:11px;padding:6px 10px;font-size:12px;cursor:pointer;white-space:nowrap}
   .chip.on{background:var(--fg);color:var(--bg);border-color:var(--fg)}
   .chip:disabled{opacity:.45;cursor:default}
-  .send{width:38px;height:38px;border-radius:50%;border:0;background:var(--fg);color:var(--bg);font-size:16px;cursor:pointer;flex:none}
+  .send{width:38px;height:38px;border-radius:50%;border:0;background:var(--fg);color:var(--bg);cursor:pointer;flex:none;padding:0;display:flex;align-items:center;justify-content:center}
+  .send .ic{width:24px;height:24px;display:block;fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round}
+  .send .ic rect{fill:currentColor;stroke:none}
   .send:disabled{opacity:.45;cursor:default}
   .meta{display:flex;justify-content:space-between;gap:12px;color:var(--muted);font-size:10px;padding:8px 6px 0}
   .meta .left{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -123,13 +126,13 @@
       <button data-act="compress">压缩会话<small id="rounds">共 0 轮会话</small></button>
     </div>
     <div class="composer">
-      <button id="btnPlus" class="plus">＋</button>
+      <button id="btnPlus" class="plus" aria-label="添加"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v16M4 12h16"/></svg></button>
       <textarea id="input" rows="1" placeholder="发消息…"></textarea>
       <div class="tools">
         <button id="btnThink" class="chip">思考</button>
         <button id="btnSearch" class="chip">联网</button>
       </div>
-      <button id="btnSend" class="send">↑</button>
+      <button id="btnSend" class="send" aria-label="发送"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4M5 11l7-7 7 7"/></svg></button>
     </div>
     <div class="meta">
       <span class="left" id="usage"></span>
@@ -183,6 +186,8 @@
   let turnSeq = 0;
   const composerEl = document.querySelector('.composer');
   const mentionEl = document.getElementById('mention');
+  const ICON_UP = '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4M5 11l7-7 7 7"/></svg>';
+  const ICON_STOP = '<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>';
 
   function inputHasContent() {
     return input.value.trim().length > 0 || attachments.length > 0;
@@ -192,15 +197,19 @@
   function updateSendButton() {
     if (editing) {
       btnSend.disabled = true;
-      btnSend.textContent = '↑';
+      btnSend.innerHTML = ICON_UP;
+      btnSend.setAttribute('aria-label', '发送');
       return;
     }
     if (streaming) {
       btnSend.disabled = false;
-      btnSend.textContent = inputHasContent() ? '↑' : '■';
+      const hasContent = inputHasContent();
+      btnSend.innerHTML = hasContent ? ICON_UP : ICON_STOP;
+      btnSend.setAttribute('aria-label', hasContent ? '发送' : '停止');
     } else {
       btnSend.disabled = uploading > 0;
-      btnSend.textContent = '↑';
+      btnSend.innerHTML = ICON_UP;
+      btnSend.setAttribute('aria-label', '发送');
     }
   }
 

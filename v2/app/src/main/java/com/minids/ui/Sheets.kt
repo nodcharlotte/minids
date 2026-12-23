@@ -67,7 +67,8 @@ fun SettingsSheet(
     onGroupKeyB: (String) -> Unit,
     onPersonaA: (Persona) -> Unit,
     onPersonaB: (Persona) -> Unit,
-    onNsfwMode: (Boolean) -> Unit
+    onNsfwMode: (Boolean) -> Unit,
+    onGroupRounds: (Int) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var exp by remember { mutableStateOf(log2(state.settings.contextTokens.toFloat())) }
@@ -215,6 +216,45 @@ fun SettingsSheet(
                     Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    Text("回复轮数", fontSize = 14.sp)
+                    Spacer(Modifier.weight(1f))
+                    listOf(1, 2, 3).forEach { n ->
+                        val selected = state.settings.groupRounds == n
+                        Box(
+                            Modifier
+                                .padding(start = 8.dp)
+                                .size(36.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(
+                                    if (selected) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.surfaceVariant
+                                )
+                                .clickable { onGroupRounds(n) },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                n.toString(),
+                                fontSize = 14.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (selected) MaterialTheme.colorScheme.onPrimary
+                                else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+                Text(
+                    "每个模型每次最多连续说几条。@ 点名时各回一次，不受影响。",
+                    fontSize = 10.sp,
+                    lineHeight = 15.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 4.dp, start = 2.dp)
+                )
+
+                Spacer(Modifier.height(18.dp))
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Text("安全审查解除", fontSize = 14.sp)
                     Spacer(Modifier.weight(1f))
                     Text(
@@ -324,7 +364,7 @@ fun SettingsSheet(
                     steps = 8
                 )
                 Text(
-                    "2K – 1M tokens。超出预算时从最早的消息开始丢弃，摘要始终保留。",
+                    "2K – 1M tokens。超出预算时从最早的消息开始整段丢弃，一次丢到预算的 70% 左右（为了保住缓存命中），摘要始终保留。",
                     fontSize = 10.sp,
                     lineHeight = 15.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,

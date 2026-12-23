@@ -219,6 +219,13 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { prefs.setNsfwMode(v) }
     }
 
+    /** 群聊「回复轮数」：每个模型每次最多说几条（1–3）。进行中的回合已按开始时的设置运行，不受影响。 */
+    fun saveGroupRounds(v: Int) {
+        val n = v.coerceIn(1, 3)
+        _state.update { it.copy(settings = it.settings.copy(groupRounds = n)) }
+        viewModelScope.launch { prefs.setGroupRounds(n) }
+    }
+
     /** 群聊开启时只用群聊的两个 Key；否则用 v1.1 的单聊 Key。 */
     private fun keysReady(s: AppSettings): Boolean =
         if (s.groupMode) s.groupKeyA.isNotBlank() && s.groupKeyB.isNotBlank() else s.apiKey.isNotBlank()
@@ -498,8 +505,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         sink: WebSink?
     ) {
         val st = _state.value
-        val mapped = GroupChat.buildRequest(history, "A", st.settings, groupMode = false)
-        val trimmed = trimToBudget(mapped, st.settings.contextTokens)
+        val cut = cutHistory(history, st.settings.contextTokens)
+        val mapped = GroupChat.buildRequest(cut, "A", st.settings, groupMode = false)
+        val trimmed = normalize(mapped)
         val aid = uid()
         val startAt = now()
         val mySeq = ++turnSeq
@@ -552,6 +560,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                                 _state.update { it.copy(usage = formatted) }
                                 sink?.usage(formatted)
                             }
+                            is Ev.Done -> Unit
                         }
                     }
                 patch(aid) {
@@ -578,7 +587,31 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private data class GroupReply(val noReply: Boolean, val history: List<Msg>)
+    private data class GroupReply(
+        val noReply: Boolean,
+        val history: List<Msg>,
+        /** 正文末尾带了【无回复】：交给下一位说一轮，然后本轮停止。 */
+        val stopAfterNext: Boolean = false
+    )
+
+    /** 一个群聊回合里所有请求的用量合计。判断「无回复」的请求同样计费，也算在内。 */
+    private class UsageAcc {
+        var prompt = 0
+        var completion = 0
+        var cacheHit = 0
+
+        fun add(u: Ev.Usage) {
+            prompt += u.prompt
+            completion += u.completion
+            cacheHit += u.cacheHit
+        }
+
+        fun remove(u: Ev.Usage) {
+            prompt -= u.prompt
+            completion -= u.completion
+            cacheHit -= u.cacheHit
+        }
+    }
 
     /** 群聊（两个模型，各自人格）：随机先答，然后另一方自主判断是否接话。 */
     private fun runGroupTurn(
@@ -593,7 +626,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val mentioned = lastUser?.let { GroupChat.parseMentions(it.text, settings) }.orEmpty()
         val explicit = if (mentioned.isNotEmpty() && mentioned.size < GroupChat.MEMBERS.size) mentioned else emptyList()
         val randomFirst = GroupChat.MEMBERS[Random.nextInt(GroupChat.MEMBERS.size)]
+        // 截断起点只在回合开始时定一次，本回合所有请求共用，窗口不在回合中间滑动
+        val base = cutHistory(history, settings.contextTokens)
         val mySeq = ++turnSeq
+        val usageAcc = UsageAcc()
 
         _state.update { it.copy(streaming = true, usage = "") }
 
@@ -601,23 +637,28 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 if (explicit.isNotEmpty()) {
                     // 只让被 @ 的成员按 @ 顺序各回一次，不接龙
-                    var current = history
+                    var current = base
+                    var stopAfterNext = false
                     for (sp in explicit) {
                         if (mySeq != turnSeq) throw CancellationException()
                         val res = streamGroupOne(
-                            current, sp, settings, thinking, search, sink, mySeq,
+                            current, sp, settings, thinking, search, sink, mySeq, usageAcc,
                             "用户点名了你，请按你的身份回复一次。"
                         )
                         if (res.noReply) break
                         current = res.history
+                        if (stopAfterNext) break
+                        if (res.stopAfterNext) stopAfterNext = true
                     }
                 } else {
-                    // 不 @ 或 @ 全部：随机选一个先答，之后交替，每人最多 3 条
+                    // 不 @ 或 @ 全部：随机选一个先答，之后交替，每人最多 groupRounds 条
                     val counts = mutableMapOf("A" to 0, "B" to 0)
                     var speaker = randomFirst
+                    var current = base
+                    var stopAfterNext = false
                     var first = true
-                    var current = history
-                    while (counts[speaker]!! < MAX_GROUP_SPEAK) {
+                    val maxSpeak = settings.groupRounds.coerceIn(1, 3)
+                    while (counts[speaker]!! < maxSpeak) {
                         if (mySeq != turnSeq) throw CancellationException()
                         val instruction = if (first) {
                             "你是这一轮第一个回复的成员，请按你的身份回答用户的消息。"
@@ -625,12 +666,15 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                             "现在轮到你接话。如果你有想说的就回复；如果不需要接话，只输出${GroupChat.NO_REPLY}。"
                         }
                         val res = streamGroupOne(
-                            current, speaker, settings, thinking, search, sink, mySeq, instruction
+                            current, speaker, settings, thinking, search, sink, mySeq, usageAcc,
+                            instruction
                         )
                         if (res.noReply) break
                         current = res.history
                         counts[speaker] = counts[speaker]!! + 1
                         first = false
+                        if (stopAfterNext) break
+                        if (res.stopAfterNext) stopAfterNext = true
                         speaker = GroupChat.other(speaker)
                     }
                 }
@@ -658,11 +702,13 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         search: Boolean,
         sink: WebSink?,
         mySeq: Int,
+        usageAcc: UsageAcc,
         instruction: String
     ): GroupReply {
         if (mySeq != turnSeq) throw CancellationException()
+        // history 已在回合开始时按预算截好，这里不再二次截断（再截会让起点在回合中间移动）
         val mapped = GroupChat.buildRequest(history, speaker, settings, groupMode = true, instruction = instruction)
-        val trimmed = trimToBudget(mapped, settings.contextTokens)
+        val trimmed = normalize(mapped)
         val aid = uid()
         val startAt = now()
         val snapName = GroupChat.personaOf(settings, speaker).name.trim().takeIf { it.isNotBlank() }
@@ -681,6 +727,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val raw = StringBuilder()
         val think = StringBuilder()
         var shown = ""
+        // 本请求已计入合计的那条用量；同一请求若重复收到用量，先扣掉旧的再加新的，避免重复计算
+        var counted: Ev.Usage? = null
         val marker = GroupChat.NO_REPLY
 
         fun stripMarkers(s: String): String {
@@ -740,25 +788,33 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                         }
                     }
                     is Ev.Usage -> {
-                        val formatted = formatUsage(ev)
+                        // 群聊显示的是本回合所有请求的合计，而不是最近这一句的
+                        counted?.let { usageAcc.remove(it) }
+                        usageAcc.add(ev)
+                        counted = ev
+                        val formatted = formatUsageTotal(usageAcc)
                         _state.update { it.copy(usage = formatted) }
                         sink?.usage(formatted)
                     }
+                    is Ev.Done -> Unit
                 }
             }
             if (mySeq != turnSeq) throw CancellationException()
-            val finalText = stripMarkers(raw.toString()).trim()
+            val rawText = raw.toString()
+            val finalText = stripMarkers(rawText).trim()
             if (finalText.isEmpty()) {
                 removeMessage(aid)
                 sink?.drop()
                 return GroupReply(true, history)
             }
+            // 兜底：模型说了正文却仍在末尾附带【无回复】。正文照常展示，交下一位说一轮后停止。
+            val stopAfterNext = rawText.trimEnd().endsWith(marker)
             if (finalText.length > shown.length && finalText.startsWith(shown)) {
                 sink?.text(finalText.substring(shown.length))
             }
             patch(aid) { it.copy(text = finalText, thinkingMs = now() - startAt, searchStatus = null) }
             val msg = _state.value.chat.messages.firstOrNull { it.id == aid }
-            return GroupReply(false, history + (msg ?: placeholder.copy(text = finalText)))
+            return GroupReply(false, history + (msg ?: placeholder.copy(text = finalText)), stopAfterNext)
         } catch (e: CancellationException) {
             patch(aid) { it.copy(thinkingMs = now() - startAt, searchStatus = null) }
             throw e
@@ -946,6 +1002,30 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         it.copy(editingId = null, editingText = "", editingAttachments = emptyList())
     }
 
+    /** 直接编辑摘要正文；只改这条摘要，不触发新回答。 */
+    fun saveSummary(id: String, text: String): Boolean {
+        val st = _state.value
+        if (st.streaming || st.compressing) return false
+        val body = text.trim()
+        if (body.isEmpty()) {
+            notice("摘要不能为空")
+            return false
+        }
+        if (st.chat.messages.none { it.id == id && it.role == "system" }) return false
+        _state.update { s ->
+            s.copy(
+                chat = s.chat.copy(
+                    messages = s.chat.messages.map {
+                        if (it.id == id) it.copy(text = body) else it
+                    },
+                    updatedAt = now()
+                )
+            )
+        }
+        persist()
+        return true
+    }
+
     fun removeEditAttachment(fileId: String) = _state.update { s ->
         s.copy(editingAttachments = s.editingAttachments.filterNot { it.fileId == fileId })
     }
@@ -1053,6 +1133,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         val msgs = st.chat.messages
+        val oldSummaries = msgs.filter { it.role == "system" }
         val userIdx = msgs.withIndex().filter { it.value.role == "user" }.map { it.index }
         val rounds = userIdx.size
 
@@ -1075,33 +1156,38 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
         _state.update { it.copy(compressing = true) }
         return try {
-            val df = java.text.SimpleDateFormat("M月d日", Locale.CHINA)
+            // 压缩会话每次只压缩本次范围内的旧消息，生成一份新的普通摘要；
+            // 已有摘要文本保留，新摘要直接追加在它后面，仍然只有一条摘要消息。
+            // 群聊里仍用模型A（角色名）/模型B（角色名）区分发言者。
+            val dfDay = java.text.SimpleDateFormat("M月d日", Locale.CHINA)
+            val dfTime = java.text.SimpleDateFormat("HH:mm", Locale.CHINA)
             val prompt = buildString {
-                append("下面是一段对话记录，其中可能已经包含更早的摘要。请把它整体合并压缩成一份新的摘要，")
-                append("严格按以下四段输出，用中文，只输出摘要正文，不要开场白：\n\n")
-                append("【会话规则与要求】\n用户提出的规则、约束、要求，严格保留，不要改写要点。\n\n")
-                append("【用户基础信息】\n只记录不易变更的信息，如电脑环境、设备环境、生活起居、位置、工作等；不确定的不写。\n\n")
-                append("【用户偏好】\n倾向的话题、内容、回复方式、角色扮演等。\n\n")
-                append("【历史对话时间线】\n按日期（X月X日）列出：用户聊了什么；模型A（名称）回复了什么；模型B（名称）回复了什么。")
-                append("单聊里的助手写作“模型A”，群聊里写作“模型A（角色名）”“模型B（角色名）”。")
-                append("合并同类、去重，保留关键事实、结论、决定、重要细节和未完成事项。\n\n")
-                append("=== 记录 ===\n\n")
+                append("下面是一段对话记录（按日期分节）。请把它压缩成一份摘要：按日期分节整理，日期从早到晚；")
+                append("每天写成一大段（同一天的用户和模型发言合并在同一段，不要拆成多条列表），")
+                append("段首写明日期（如「12月23日：」）；保留关键事实、结论、决定、用户偏好、重要细节。")
+                append("用中文，最多 2000 字，只输出摘要正文，不要开场白。\n\n")
+                append("摘要里凡是概括对话内容，都必须标明说话人物，写作「用户：…」「模型A：…」，")
+                append("群聊里的助手写作「模型A（角色名）：…」「模型B（角色名）：…」。\n\n")
+                append("记录的节标题是日期，方括号里是时间。\n\n")
+                var currentDay = ""
                 head.forEach { m ->
+                    if (m.role == "system") return@forEach
                     if (m.text.isBlank() && m.attachments.isEmpty()) return@forEach
-                    val date = if (m.ts > 0) "[" + df.format(java.util.Date(m.ts)) + "] " else ""
-                    when (m.role) {
-                        "system" -> {
-                            append("【已有摘要】\n").append(m.text).append("\n\n")
-                        }
-                        "user" -> {
-                            append(date).append("用户：").append(m.text).append("\n\n")
-                        }
-                        "assistant" -> {
-                            append(date).append(GroupChat.fullLabelOf(m)).append("：").append(m.text).append("\n\n")
-                        }
-                        else -> {
-                            append(date).append("备注：").append(m.text).append("\n\n")
-                        }
+                    val who = when (m.role) {
+                        "user" -> "用户"
+                        "assistant" -> GroupChat.fullLabelOf(m)
+                        else -> "备注"
+                    }
+                    val day = if (m.ts > 0) dfDay.format(java.util.Date(m.ts)) else "未标日期"
+                    if (day != currentDay) {
+                        append("=== ").append(day).append(" ===\n")
+                        currentDay = day
+                    }
+                    val stamp = if (m.ts > 0) "[" + dfTime.format(java.util.Date(m.ts)) + "] " else ""
+                    if (m.text.isNotBlank()) {
+                        append(stamp).append(who).append("：").append(m.text).append("\n\n")
+                    } else {
+                        append(stamp)
                     }
                     if (m.attachments.isNotEmpty()) {
                         append("（附件：").append(m.attachments.joinToString("、") { it.name }).append("）\n\n")
@@ -1109,21 +1195,38 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             val sb = StringBuilder()
+            var streamDone = false
             DeepSeekApi.chat(
                 key = activeKey(st.settings),
                 messages = listOf(Msg(id = uid(), role = "user", text = prompt)),
                 thinking = false,
-                search = false,
-                maxTokens = SUMMARY_MAX_TOKENS
-            ).collect { if (it is Ev.Text) sb.append(it.t) }
+                search = false
+            ).collect {
+                when (it) {
+                    is Ev.Text -> sb.append(it.t)
+                    is Ev.Done -> streamDone = true
+                    else -> Unit
+                }
+            }
 
             val body = sb.toString().trim()
             if (body.isEmpty()) throw IllegalStateException("模型没有返回摘要")
+            if (!streamDone) throw IllegalStateException("摘要响应不完整，未替换原会话")
 
+            val previousTexts = oldSummaries.map { it.text.trim() }.filter { it.isNotEmpty() }
+            val previous = when {
+                previousTexts.isEmpty() -> ""
+                previousTexts.size == 1 -> previousTexts[0]
+                else -> previousTexts[0] + "\n\n" +
+                    previousTexts.drop(1).joinToString("\n\n") {
+                        it.removePrefix("【早前对话摘要】").trim()
+                    }
+            }
+            val summaryText = if (previous.isEmpty()) "【早前对话摘要】\n$body" else "$previous\n\n$body"
             val summary = Msg(
-                id = uid(),
+                id = oldSummaries.firstOrNull { it.text.isNotBlank() }?.id ?: uid(),
                 role = "system",
-                text = "【早前对话摘要】\n$body",
+                text = summaryText,
                 ts = now()
             )
             _state.update {
@@ -1165,27 +1268,39 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         return try {
             val raw = summaries.joinToString("\n\n") { it.text.trim() }
             val prompt = buildString {
-                append("下面是一份已有的对话摘要，请重新压缩它，输出仍然严格使用四段结构：\n\n")
-                append("【会话规则与要求】\n严格保留用户提出的规则、约束、要求，不得删改要点。\n\n")
+                append("下面是一份已有的对话摘要（可能由多份摘要累积而成），请把它重新整理压缩成一份摘要，")
+                append("严格使用以下三段结构：\n\n")
+                append("【会话规则与要求】\n用户提出的规则、约束、要求与用户偏好，严格保留，不得删改要点。\n\n")
                 append("【用户基础信息】\n基本保留，只在明显重复时精简。\n\n")
-                append("【用户偏好】\n基本保留，只在明显重复时精简。\n\n")
                 append("【历史对话时间线】\n这是主要压缩对象：合并重复内容、删去次要细节，按日期保留关键事件，")
-                append("并保留准确的发言者标识（模型A / 模型A（名称） / 模型B（名称））。\n\n")
+                append("并保留准确的发言者标识（用户 / 模型A / 模型A（名称） / 模型B（名称））。\n\n")
                 append("总长度不超过 ${Tokens.short(SUMMARY_KEEP_TOKENS)} token")
                 append("（约 ${(SUMMARY_KEEP_TOKENS * 1.1).toInt()} 个汉字）。只输出摘要正文，不要开场白。\n\n")
+                append("凡是概括历史对话内容，都必须标明说话人物，写作「用户：…」「模型A：…」，")
+                append("群聊里的助手写作「模型A（角色名）：…」「模型B（角色名）：…」。\n\n")
+                append("三段必须全部输出，标题不能省略；【历史对话时间线】不能为空。\n\n")
                 append(raw)
             }
             val sb = StringBuilder()
+            var streamDone = false
             DeepSeekApi.chat(
                 key = activeKey(st.settings),
                 messages = listOf(Msg(id = uid(), role = "user", text = prompt)),
                 thinking = false,
                 search = false,
                 maxTokens = SUMMARY_KEEP_TOKENS + 2048
-            ).collect { if (it is Ev.Text) sb.append(it.t) }
+            ).collect {
+                when (it) {
+                    is Ev.Text -> sb.append(it.t)
+                    is Ev.Done -> streamDone = true
+                    else -> Unit
+                }
+            }
 
             val body = sb.toString().trim()
             if (body.isEmpty()) throw IllegalStateException("模型没有返回摘要")
+            if (!streamDone) throw IllegalStateException("摘要响应不完整，未替换原会话")
+            ensureSummaryComplete(body)
 
             val summary = Msg(
                 id = uid(),
@@ -1270,29 +1385,46 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** 上下文截断的起点（消息 id）。同一个起点会沿用很多回合，避免窗口每回合往后滑、让前缀缓存整段失效。 */
+    private var cutAnchorId: String? = null
+
     /**
-     * 按预算从尾部取整段，并把起点对齐到 user 消息，
-     * 避免裁剪后请求以 assistant 开头（API 会 400）。
+     * 按预算决定本回合发给模型的历史，回合开始时只算一次，回合内的所有请求共用同一个起点：
+     * - 上次的起点还在、且从它到末尾没超预算：沿用，前缀不变，缓存可命中；
+     * - 超预算：一次性裁到预算的 70%，起点对齐到 user 消息（避免请求以 assistant 开头，API 会 400），
+     *   之后好几个回合都不用再动；
+     * - 摘要（system）始终保留。
+     * 回合内新增的消息允许略微超出预算，预算本来就是本地估算。
      */
-    private fun trimToBudget(all: List<Msg>, budget: Int): List<Msg> {
-        val normalized = normalize(all)
-        if (normalized.isEmpty()) return normalized
+    private fun cutHistory(history: List<Msg>, budget: Int): List<Msg> {
+        if (budget <= 0) return history
+        val systems = history.filter { it.role == "system" }
+        val body = history.filter { it.role != "system" }
+        if (body.isEmpty()) return history
 
-        val head = normalized.takeWhile { it.role == "system" }
-        val body = normalized.drop(head.size)
-        if (body.isEmpty() || budget <= 0) return normalized
-
-        var total = 0
-        var start = body.size
-        for (i in body.indices.reversed()) {
-            val c = cost(body[i])
-            if (total + c > budget && start < body.size) break
-            total += c
-            start = i
+        fun costFrom(i: Int): Int {
+            var t = 0
+            for (k in i until body.size) t += cost(body[k])
+            return t
         }
-        while (start < body.size && body[start].role != "user") start++
-        val tail = if (start < body.size) body.drop(start) else body.takeLast(1)
-        return head + tail
+
+        var start = cutAnchorId?.let { id -> body.indexOfFirst { it.id == id } } ?: -1
+        if (start < 0) start = 0
+        if (costFrom(start) > budget) {
+            val target = (budget * 0.7f).toInt()
+            var total = 0
+            var s = body.size
+            for (i in body.indices.reversed()) {
+                val c = cost(body[i])
+                if (total + c > target && s < body.size) break
+                total += c
+                s = i
+            }
+            while (s < body.size && body[s].role != "user") s++
+            start = if (s < body.size) s else body.indexOfLast { it.role == "user" }.coerceAtLeast(0)
+        }
+        cutAnchorId = body[start].id
+        return systems + body.drop(start)
     }
 
     /** 去掉失败的空气泡，合并相邻 user 消息，保持 user/assistant 交替。 */
@@ -1324,9 +1456,31 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun estimate(s: String): Int = Tokens.estimate(s)
 
+    /** 压缩摘要结果必须三段齐全且都有内容，否则不能覆盖之前的摘要。 */
+    private fun ensureSummaryComplete(body: String) {
+        val required = listOf("【会话规则与要求】", "【用户基础信息】", "【历史对话时间线】")
+        val missing = required.filter { !body.contains(it) }
+        if (missing.isNotEmpty()) {
+            throw IllegalStateException("摘要不完整，缺少${missing.joinToString("、")}，未替换原会话")
+        }
+        val positions = required.map { it to body.indexOf(it) }.sortedBy { it.second }
+        positions.forEachIndexed { i, (head, pos) ->
+            val end = if (i + 1 < positions.size) positions[i + 1].second else body.length
+            if (body.substring(pos + head.length, end).trim().isBlank()) {
+                throw IllegalStateException("摘要的${head}内容为空，未替换原会话")
+            }
+        }
+    }
+
     private fun formatUsage(u: Ev.Usage): String {
         val pct = if (u.prompt > 0) Math.round(u.cacheHit * 100f / u.prompt) else 0
         return "输入 ${compact(u.prompt)} token · 缓存命中 $pct% · 输出 ${compact(u.completion)} token"
+    }
+
+    /** 群聊回合合计：不再统计请求次数，命中率按合计的输入 token 算。 */
+    private fun formatUsageTotal(a: UsageAcc): String {
+        val pct = if (a.prompt > 0) Math.round(a.cacheHit * 100f / a.prompt) else 0
+        return "本轮，输入 ${compact(a.prompt)} token · 缓存命中 $pct% · 输出 ${compact(a.completion)} token"
     }
 
     private fun compact(v: Int): String =
@@ -1339,13 +1493,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     companion object {
         const val KEEP_ROUNDS = 10
 
-        /** 群聊里每人每轮最多说几条。 */
-        const val MAX_GROUP_SPEAK = 3
-
         /** 压缩摘要的目标（约 10k token）。 */
         const val SUMMARY_KEEP_TOKENS = 10_000
-
-        /** 压缩会话的输出上限，避免摘要被截断。 */
-        const val SUMMARY_MAX_TOKENS = 32_768
     }
 }

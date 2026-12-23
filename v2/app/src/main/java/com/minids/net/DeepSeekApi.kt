@@ -56,6 +56,8 @@ sealed interface Ev {
     data class Status(val s: String) : Ev
     data class Meta(val toolCalls: String?, val sources: List<Source>) : Ev
     data class Usage(val prompt: Int, val completion: Int, val cacheHit: Int) : Ev
+    /** 流正常收到 [DONE] 才会发出；用于需要“完整响应”才能覆盖旧数据的场景（压缩摘要）。 */
+    object Done : Ev
 }
 
 object DeepSeekApi {
@@ -240,7 +242,10 @@ object DeepSeekApi {
                         if (!line.startsWith("data:")) continue
                         val data = line.removePrefix("data:").trim()
                         if (data.isEmpty()) continue
-                        if (data == "[DONE]") break
+                        if (data == "[DONE]") {
+                            send(Ev.Done)
+                            break
+                        }
                         try {
                             parse(data).forEach { send(it) }
                         } catch (e: ApiException) {
@@ -288,13 +293,22 @@ object DeepSeekApi {
             put("messages", buildJsonArray {
                 val lastUser = messages.indexOfLast { it.role == "user" }
                 messages.forEachIndexed { index, m ->
-                    if (index == lastUser) {
-                        addJsonObject {
-                            put("role", "latest_reminder")
-                            put("content", reminderLine())
+                    if (m.role == "user") {
+                        // 官方要求：每条 user 消息前各带一条 latest_reminder，并随历史一起回传，
+                        // 否则前缀对不上、缓存命中下降。日期取这条消息自己的时间，保证每次请求都一样。
+                        val line = when {
+                            m.ts > 0L -> reminderLine(m.ts)
+                            index == lastUser -> reminderLine(System.currentTimeMillis())
+                            else -> null
+                        }
+                        if (line != null) {
+                            addJsonObject {
+                                put("role", "latest_reminder")
+                                put("content", line)
+                            }
                         }
                     }
-                    add(messageJson(m, index == lastUser))
+                    add(messageJson(m))
                 }
             })
         }
@@ -302,8 +316,8 @@ object DeepSeekApi {
     }
 
     /** 官方 User Metadata Marker：日期,星期,地点,平台,语言。 */
-    private fun reminderLine(): String {
-        val now = LocalDateTime.now()
+    private fun reminderLine(ts: Long): String {
+        val now = LocalDateTime.ofInstant(java.time.Instant.ofEpochMilli(ts), ZoneId.systemDefault())
         val weekday = when (now.dayOfWeek) {
             DayOfWeek.MONDAY -> "星期一"
             DayOfWeek.TUESDAY -> "星期二"
@@ -316,17 +330,10 @@ object DeepSeekApi {
         return "${now.toLocalDate()},$weekday,,App,中文"
     }
 
-    private fun nowLine(): String {
-        val now = LocalDateTime.now()
-        val fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm EEEE", Locale.CHINA)
-        return "${now.format(fmt)}，${ZoneId.systemDefault().id}"
-    }
-
-    private fun messageJson(m: Msg, isLastUser: Boolean = false): JsonObject = buildJsonObject {
+    /** 客户端时间（几点几分）由 GroupChat.stampOf 按每条消息自己的时间写进正文，这里不再追加。 */
+    private fun messageJson(m: Msg): JsonObject = buildJsonObject {
         put("role", m.role)
-        // 客户端当前时间：模型自己不知道今天几号几点，不给就会瞎编
-        val stamp = if (isLastUser) "\n\n（客户端时间：${nowLine()}）" else ""
-        val body = (m.text.trim() + stamp).trim()
+        val body = m.text.trim()
 
         if (m.role == "user" && m.attachments.isNotEmpty()) {
             put("content", buildJsonArray {
